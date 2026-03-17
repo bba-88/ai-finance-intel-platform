@@ -8,7 +8,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from pydantic import BaseModel
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import models
@@ -30,6 +30,7 @@ class SignalOut(BaseModel):
     risk_factors: list[str]
     catalysts: list[str]
     source_label: str
+    source_url: str
     cost_usd: float
     created_at: datetime
 
@@ -47,8 +48,9 @@ async def list_signals(
     db: AsyncSession = Depends(get_db),
 ):
     q = (
-        select(models.Signal, models.Company.ticker)
+        select(models.Signal, models.Company.ticker, models.FilingEvent.url)
         .join(models.Company)
+        .outerjoin(models.FilingEvent, models.Signal.event_id == models.FilingEvent.id)
         .order_by(desc(models.Signal.created_at))
         .limit(limit)
     )
@@ -59,21 +61,22 @@ async def list_signals(
 
     result = await db.execute(q)
     rows = result.all()
-    return [_to_out(sig, t) for sig, t in rows]
+    return [_to_out(sig, t, url or "") for sig, t, url in rows]
 
 
 @router.get("/{signal_id}", response_model=SignalOut)
 async def get_signal(signal_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
-        select(models.Signal, models.Company.ticker)
+        select(models.Signal, models.Company.ticker, models.FilingEvent.url)
         .join(models.Company)
+        .outerjoin(models.FilingEvent, models.Signal.event_id == models.FilingEvent.id)
         .where(models.Signal.id == signal_id)
     )
     row = result.one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="Signal not found")
-    sig, ticker = row
-    return _to_out(sig, ticker)
+    sig, ticker, url = row
+    return _to_out(sig, ticker, url or "")
 
 
 # ── Trigger scan ──────────────────────────────────────────────────────────────
@@ -85,7 +88,7 @@ async def trigger_scan(
 ):
     """Start a full data scan + analysis pipeline in the background."""
     background_tasks.add_task(_run_scan_background, days_back)
-    return {"message": "Scan started", "days_back": days_back}
+    return {"message": "Scan started — already-analyzed filings will be served from cache", "days_back": days_back}
 
 
 async def _run_scan_background(days_back: int) -> None:
@@ -110,14 +113,48 @@ async def _run_scan_background(days_back: int) -> None:
             logger.info("Scan found no new events")
             return
 
+        # Load successfully analyzed URLs — skip these on re-scan (already cached)
+        success_result = await db.execute(
+            select(models.FilingEvent.url)
+            .join(models.Signal, models.Signal.event_id == models.FilingEvent.id)
+            .where(models.Signal.confidence > 0)
+        )
+        seen_urls: set[str] = {row[0] for row in success_result.all()}
+
+        # Load error signal records — these get wiped and re-analyzed on next scan
+        error_result = await db.execute(
+            select(models.FilingEvent.id, models.FilingEvent.url, models.Signal.id)
+            .join(models.Signal, models.Signal.event_id == models.FilingEvent.id)
+            .where(models.Signal.confidence == 0)
+        )
+        # url -> (filing_id, signal_id)
+        error_filings: dict[str, tuple[int, int]] = {
+            url: (fid, sid) for fid, url, sid in error_result.all()
+        }
+
         analyzer = get_analyzer()
         new_signals = 0
+        skipped = 0
 
         for event in events:
-            # Check duplicate (same company + same day from same source)
             company_id = company_map.get(event.ticker)
             if not company_id:
                 continue
+
+            # Skip if this URL was already successfully analyzed
+            url_key = event.url[:999]
+            if url_key in seen_urls:
+                skipped += 1
+                continue
+            seen_urls.add(url_key)  # prevent duplicates within the same scan batch
+
+            # If a previous run left an error signal for this URL, delete it before re-analyzing
+            if url_key in error_filings:
+                old_filing_id, old_signal_id = error_filings[url_key]
+                await db.execute(delete(models.Signal).where(models.Signal.id == old_signal_id))
+                await db.execute(delete(models.FilingEvent).where(models.FilingEvent.id == old_filing_id))
+                await db.flush()
+                logger.info("Cleared error signal for %s — will re-analyze", event.ticker)
 
             # Store raw event
             filing = models.FilingEvent(
@@ -161,7 +198,10 @@ async def _run_scan_background(days_back: int) -> None:
             ))
 
         await db.commit()
-        logger.info("Scan complete: %d events → %d signals", len(events), new_signals)
+        logger.info(
+            "Scan complete: %d events → %d new signals, %d skipped (cached)",
+            len(events), new_signals, skipped,
+        )
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
@@ -203,7 +243,7 @@ async def stats_summary(db: AsyncSession = Depends(get_db)):
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _to_out(sig: models.Signal, ticker: str) -> SignalOut:
+def _to_out(sig: models.Signal, ticker: str, source_url: str) -> SignalOut:
     return SignalOut(
         id=sig.id,
         ticker=ticker,
@@ -214,6 +254,7 @@ def _to_out(sig: models.Signal, ticker: str) -> SignalOut:
         risk_factors=sig.risks_list(),
         catalysts=sig.catalysts_list() if hasattr(sig, "catalysts_list") else [],
         source_label=sig.source_label or "",
+        source_url=source_url,
         cost_usd=sig.cost_usd or 0.0,
         created_at=sig.created_at,
     )
