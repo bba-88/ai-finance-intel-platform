@@ -25,9 +25,11 @@ class DataSource(str, PyEnum):
     SEC_8K = "sec_8k"
     SEC_10K = "sec_10k"
     SEC_10Q = "sec_10q"
+    SEC_FORM4 = "sec_form4"
     REDDIT = "reddit"
     RSS = "rss"
     EARNINGS = "earnings"
+    MACRO = "macro"
 
 
 # ── Companies ─────────────────────────────────────────────────────────────────

@@ -204,6 +204,72 @@ async def _run_scan_background(days_back: int) -> None:
         )
 
 
+# ── By-ticker bundle ──────────────────────────────────────────────────────────
+
+@router.get("/by-ticker")
+async def signals_by_ticker(db: AsyncSession = Depends(get_db)):
+    """
+    Returns signals grouped by ticker.
+    Each group includes the latest direction, composite confidence,
+    signal count per source, and all individual signals.
+    """
+    result = await db.execute(
+        select(models.Signal, models.Company.ticker, models.FilingEvent.url)
+        .join(models.Company)
+        .outerjoin(models.FilingEvent, models.Signal.event_id == models.FilingEvent.id)
+        .order_by(desc(models.Signal.created_at))
+    )
+    rows = result.all()
+
+    # Group by ticker
+    groups: dict[str, dict] = {}
+    for sig, ticker, url in rows:
+        if ticker not in groups:
+            groups[ticker] = {
+                "ticker": ticker,
+                "signals": [],
+                "source_counts": {},
+                "bullish": 0,
+                "bearish": 0,
+                "neutral": 0,
+            }
+        g = groups[ticker]
+        direction = sig.direction.value if hasattr(sig.direction, "value") else sig.direction
+        g["signals"].append(_to_out(sig, ticker, url or ""))
+        g[direction] = g.get(direction, 0) + 1
+        src = sig.source_label or "unknown"
+        g["source_counts"][src] = g["source_counts"].get(src, 0) + 1
+
+    # Compute composite direction and confidence for each ticker
+    bundled = []
+    for g in groups.values():
+        total = g["bullish"] + g["bearish"] + g["neutral"]
+        if g["bullish"] >= g["bearish"] and g["bullish"] >= g["neutral"]:
+            composite_dir = "bullish"
+        elif g["bearish"] >= g["bullish"] and g["bearish"] >= g["neutral"]:
+            composite_dir = "bearish"
+        else:
+            composite_dir = "neutral"
+
+        avg_conf = (
+            sum(s.confidence for s in g["signals"]) // total if total else 0
+        )
+        bundled.append({
+            "ticker": g["ticker"],
+            "composite_direction": composite_dir,
+            "avg_confidence": avg_conf,
+            "signal_count": total,
+            "bullish_count": g["bullish"],
+            "bearish_count": g["bearish"],
+            "neutral_count": g["neutral"],
+            "source_counts": g["source_counts"],
+            "signals": [s.model_dump() for s in g["signals"]],
+        })
+
+    bundled.sort(key=lambda x: x["avg_confidence"], reverse=True)
+    return bundled
+
+
 # ── Stats ─────────────────────────────────────────────────────────────────────
 
 @router.get("/stats/summary")

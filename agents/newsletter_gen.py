@@ -92,9 +92,12 @@ class NewsletterGenerator:
             api_key=settings.anthropic_api_key
         )
 
-    async def generate(self, signals: list[dict]) -> NewsletterResult:
+    async def generate(
+        self, signals: list[dict], macro_context: dict[str, str] | None = None
+    ) -> NewsletterResult:
         """
         signals: list of Signal dicts from DB
+        macro_context: optional dict of {label: value} from FREDMacroFetcher
         Returns NewsletterResult with free + pro content.
         """
         today = datetime.utcnow().strftime("%B %d, %Y")
@@ -102,6 +105,7 @@ class NewsletterGenerator:
         signal_count = len(signals)
 
         signals_text = self._format_signals(signals)
+        macro_block = self._format_macro(macro_context) if macro_context else ""
         total_cost = 0.0
 
         # Generate free tier (teaser — top signal only, hard upgrade CTA)
@@ -112,13 +116,17 @@ class NewsletterGenerator:
         )
         total_cost += free_cost
 
-        # Generate pro tier (full institutional report)
+        # Generate pro tier (full institutional report with live macro context)
+        pro_user = (
+            f"Today is {today}. Write the full institutional intelligence brief. "
+            f"{signal_count} signals scanned across tracked companies:\n\n{signals_text}"
+        )
+        if macro_block:
+            pro_user += f"\n\n{macro_block}"
+
         pro_content, pro_cost = await self._call_claude(
             system=PRO_SYSTEM,
-            user=(
-                f"Today is {today}. Write the full institutional intelligence brief. "
-                f"{signal_count} signals scanned across tracked companies:\n\n{signals_text}"
-            ),
+            user=pro_user,
             max_tokens=3000,
         )
         total_cost += pro_cost
@@ -161,6 +169,14 @@ class NewsletterGenerator:
         except Exception as exc:
             logger.warning("Newsletter Claude call failed: %s", exc)
             return f"Newsletter generation failed: {exc}", 0.0
+
+    @staticmethod
+    def _format_macro(macro: dict[str, str]) -> str:
+        lines = ["## Live Macro Context (FRED — latest available data)"]
+        for label, value in macro.items():
+            if value and value not in ("N/A", ""):
+                lines.append(f"- {label}: {value}")
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     @staticmethod
     def _format_signals(signals: list[dict]) -> str:
@@ -327,7 +343,9 @@ Today's signals are consistent with a **late-cycle, AI-capex digestion** regime.
 
 
 class MockNewsletterGenerator:
-    async def generate(self, signals: list[dict]) -> NewsletterResult:
+    async def generate(
+        self, signals: list[dict], macro_context: dict[str, str] | None = None
+    ) -> NewsletterResult:
         today = datetime.utcnow().strftime("%B %d, %Y")
         date_key = datetime.utcnow().strftime("%Y-%m-%d")
         return NewsletterResult(

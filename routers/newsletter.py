@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import models
 from database import get_db, AsyncSessionLocal
 from agents.newsletter_gen import get_newsletter_generator
+from agents.data_ingestion import FREDMacroFetcher
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/newsletter", tags=["newsletter"])
@@ -115,8 +116,16 @@ async def _generate_background() -> None:
             for sig, ticker in rows
         ]
 
+        # Fetch live macro context from FRED
+        macro_context: dict[str, str] = {}
+        try:
+            macro_context = await FREDMacroFetcher().fetch_macro_context()
+            logger.info("FRED macro context fetched: %d indicators", len(macro_context))
+        except Exception as exc:
+            logger.warning("FRED fetch failed, proceeding without macro context: %s", exc)
+
         generator = get_newsletter_generator()
-        nl_result = await generator.generate(signals_data)
+        nl_result = await generator.generate(signals_data, macro_context=macro_context)
 
         newsletter = models.Newsletter(
             date=nl_result.date,

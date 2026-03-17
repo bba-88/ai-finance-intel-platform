@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     scan_hour: int = 6
     newsletter_hour: int = 7
 
+    # External data
+    fred_api_key: str = ""
+
     # Tiers
     free_tier_limit: int = 3
 
